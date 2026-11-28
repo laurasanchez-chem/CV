@@ -1,0 +1,140 @@
+name: Actualizar indicadores (Scopus y Google Scholar)
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"   # cada lunes a las 06:17 UTC
+  workflow_dispatch:        # botón "Run workflow" en la pestaña Actions
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Descargar métricas
+        env:
+          SCOPUS_API_KEY: ${{ secrets.SCOPUS_API_KEY }}
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+        run: |
+          cat > /tmp/update_metrics.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """
+          Actualiza metrics.json con las citas e índice h de Scopus y Google Scholar.
+          Lo ejecuta automáticamente GitHub Actions (.github/workflows/update-metrics.yml).
+
+          Fuentes:
+            - Scopus: API oficial de Elsevier (Scopus Search). Necesita el secreto SCOPUS_API_KEY
+              (clave gratuita en https://dev.elsevier.com).
+            - Google Scholar: lectura del perfil público. Google bloquea a veces los servidores de
+              GitHub; si ocurre y existe el secreto SERPAPI_KEY (https://serpapi.com), se usa SerpAPI.
+          Si una fuente falla, se conservan los últimos valores válidos: la web nunca muestra ceros.
+          """
+          import datetime
+          import json
+          import os
+          import re
+          import sys
+          import urllib.parse
+          import urllib.request
+
+          SCOPUS_AUTHOR_ID = "35074959900"
+          SCHOLAR_USER = "jdATkN8AAAAJ"
+          OUT = "metrics.json"
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+
+          def get(url, headers=None):
+              req = urllib.request.Request(url, headers={"User-Agent": UA, **(headers or {})})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return r.read().decode("utf-8", "replace")
+
+
+          def h_index(cites):
+              cites = sorted(cites, reverse=True)
+              return sum(1 for i, c in enumerate(cites, 1) if c >= i)
+
+
+          def scopus():
+              key = os.environ.get("SCOPUS_API_KEY")
+              if not key:
+                  print("Scopus: falta SCOPUS_API_KEY, se omite")
+                  return None
+              cites, start = [], 0
+              while True:
+                  q = urllib.parse.urlencode({"query": f"AU-ID({SCOPUS_AUTHOR_ID})", "field": "citedby-count",
+                                              "count": 25, "start": start})
+                  data = json.loads(get(f"https://api.elsevier.com/content/search/scopus?{q}",
+                                        {"X-ELS-APIKey": key, "Accept": "application/json"}))
+                  res = data["search-results"]
+                  entries = [e for e in res.get("entry", []) if "citedby-count" in e]
+                  cites += [int(e["citedby-count"]) for e in entries]
+                  total = int(res["opensearch:totalResults"])
+                  start += 25
+                  if start >= total or not entries:
+                      break
+              return {"citas": sum(cites), "h": h_index(cites), "docs": len(cites)}
+
+
+          def scholar_direct():
+              html = get(f"https://scholar.google.com/citations?hl=en&user={SCHOLAR_USER}")
+              vals = re.findall(r'<td class="gsc_rsb_std">(\d+)</td>', html)
+              if len(vals) < 4:
+                  raise RuntimeError("tabla de métricas no encontrada (¿CAPTCHA?)")
+              return {"citas": int(vals[0]), "h": int(vals[2]), "i10": int(vals[4]) if len(vals) > 4 else None}
+
+
+          def scholar_serpapi():
+              key = os.environ.get("SERPAPI_KEY")
+              if not key:
+                  return None
+              q = urllib.parse.urlencode({"engine": "google_scholar_author", "author_id": SCHOLAR_USER, "api_key": key})
+              data = json.loads(get(f"https://serpapi.com/search.json?{q}"))
+              t = {list(r.keys())[0]: list(r.values())[0]["all"] for r in data["cited_by"]["table"]}
+              return {"citas": int(t["citations"]), "h": int(t["h_index"]), "i10": int(t.get("i10_index", 0))}
+
+
+          def main():
+              try:
+                  old = json.load(open(OUT, encoding="utf-8"))
+              except Exception:
+                  old = {}
+              new = dict(old)
+              changed = False
+              try:
+                  s = scopus()
+                  if s and s["citas"] > 0:
+                      new["scopus"] = s; changed = True
+                      print("Scopus:", s)
+              except Exception as e:
+                  print("Scopus: error", e, file=sys.stderr)
+              g = None
+              try:
+                  g = scholar_direct()
+              except Exception as e:
+                  print("Scholar directo: error", e, file=sys.stderr)
+                  try:
+                      g = scholar_serpapi()
+                  except Exception as e2:
+                      print("Scholar SerpAPI: error", e2, file=sys.stderr)
+              if g and g["citas"] > 0:
+                  new["scholar"] = g; changed = True
+                  print("Scholar:", g)
+              if changed:
+                  new["updated"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+              json.dump(new, open(OUT, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python3 /tmp/update_metrics.py
+          cat metrics.json
+      - name: Guardar cambios
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add metrics.json
+          git diff --cached --quiet || git commit -m "Actualizar indicadores de citas"
+          git push
