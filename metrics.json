@@ -1,11 +1,13 @@
 {
   "scopus": {
-    "citas": 860,
-    "h": 17
+    "citas": 864,
+    "h": 17,
+    "docs": 39
   },
   "scholar": {
-    "citas": 1104,
-    "h": 18
+    "citas": 1110,
+    "h": 19,
+    "i10": 27
   },
-  "updated": null
+  "updated": "2026-11-28T20:39:22+00:00"
 }
